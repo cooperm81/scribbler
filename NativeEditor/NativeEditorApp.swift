@@ -22,7 +22,13 @@ final class ScribblerAppDelegate: NSObject, NSApplicationDelegate {
 struct NativeEditorApp: App {
     @NSApplicationDelegateAdaptor(ScribblerAppDelegate.self) private var appDelegate
     @StateObject private var store = WorkspaceStore()
+    @StateObject private var printer = DocumentPrinter()
     @AppStorage("shortcutRevision") private var shortcutRevision = 0
+
+    private func printDocument(markdown: Bool) {
+        guard let document = store.active else { return }
+        printer.start(source: document.text, title: document.title, markdown: markdown)
+    }
 
     var body: some Scene {
         let _ = shortcutRevision
@@ -41,6 +47,14 @@ struct NativeEditorApp: App {
             CommandGroup(replacing: .saveItem) {
                 Button("Save") { sendWorkspace("save") }.keyboardShortcut(KeyboardPreferences.shortcut("save"))
                 Button("Save As…") { sendWorkspace("saveAs") }.keyboardShortcut(KeyboardPreferences.shortcut("saveAs"))
+            }
+            CommandGroup(replacing: .printItem) {
+                Button("Print Text…") { printDocument(markdown: false) }
+                    .keyboardShortcut(KeyboardPreferences.shortcut("printText"))
+                    .disabled(store.active == nil || printer.busy)
+                Button("Print Markdown…") { printDocument(markdown: true) }
+                    .keyboardShortcut(KeyboardPreferences.shortcut("printMarkdown"))
+                    .disabled(store.active == nil || printer.busy)
             }
             CommandMenu("Find") {
                 Button("Find…") { sendFind("find") }.keyboardShortcut(KeyboardPreferences.shortcut("find"))
