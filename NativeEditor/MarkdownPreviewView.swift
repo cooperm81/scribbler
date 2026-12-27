@@ -23,7 +23,9 @@ struct MarkdownPreviewView: NSViewRepresentable {
         if coordinator.ready { coordinator.refresh(webView) }
     }
 
-    private static let page: String = {
+    private static let page = makePage()
+
+    fileprivate static func makePage(styles: String = "", content: String = "") -> String {
         let css = """
         :root { color-scheme: light dark; }
         body { font: 15px -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.55;
@@ -54,9 +56,9 @@ struct MarkdownPreviewView: NSViewRepresentable {
         <!doctype html><html><head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>\(css)</style></head><body></body></html>
+        <style>\(css)</style>\(styles)</head><body>\(content)</body></html>
         """
-    }()
+    }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -169,5 +171,85 @@ private enum HTMLRenderer {
         case is LineBreak: return "<br>"
         default: return inner
         }
+    }
+}
+
+/// Keep the print snapshot separate from the live preview and its scroll position.
+@MainActor
+final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
+    @Published private(set) var busy = false
+    private var snapshot: WKWebView?
+    private var title = ""
+
+    func start(source: String, title: String, markdown: Bool) {
+        guard !busy else { return }
+        busy = true
+        self.title = title
+        let configuration = WKWebViewConfiguration()
+        configuration.defaultWebpagePreferences.allowsContentJavaScript = false
+        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 720, height: 960),
+                             configuration: configuration)
+        snapshot = view
+        view.navigationDelegate = self
+
+        // A div preserves an initial newline that HTML strips from a pre element.
+        let content = markdown
+            ? HTMLRenderer.render(Document(parsing: source))
+            : "<div class=\"source\">\(HTMLRenderer.escape(source))</div>"
+        let styles = """
+        <style>
+        :root { color-scheme: light; }
+        body { margin: 0; color: black; background: white; font-size: 11pt; }
+        .source { font: 10pt Menlo, monospace; }
+        .source, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+        pre, .table-wrap { overflow: visible; }
+        pre, :not(pre)>code { background: #eee; color: black; }
+        table { table-layout: fixed; }
+        th, td { min-width: 0; overflow-wrap: anywhere; padding: 3pt; }
+        thead { display: table-header-group; }
+        tr, img { break-inside: avoid; }
+        h1,h2,h3,h4,h5,h6 { break-after: avoid; }
+        a, blockquote, h6 { color: #333; }
+        </style>
+        """
+        let html = MarkdownPreviewView.makePage(styles: styles, content: content)
+        view.loadHTMLString(html, baseURL: nil)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === snapshot else { return }
+        defer { reset() }
+        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+        info.horizontalPagination = .fit
+        info.verticalPagination = .automatic
+        info.isVerticallyCentered = false
+        let operation = webView.printOperation(with: info)
+        operation.jobTitle = title
+        operation.run()
+    }
+
+    private func reset() {
+        snapshot?.navigationDelegate = nil
+        snapshot = nil
+        busy = false
+    }
+
+    private func failed(_ view: WKWebView, _ error: Error) {
+        guard view === snapshot else { return }
+        reset()
+        NSAlert(error: error).runModal()
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        failed(webView, error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        failed(webView, error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        failed(webView, NSError(domain: "Scribbler.Print", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "The print preview stopped. Please try printing again."]))
     }
 }

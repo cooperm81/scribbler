@@ -7,6 +7,8 @@ enum KeyboardPreferences {
         ("open", "Open…", "o", "command"),
         ("save", "Save", "s", "command"),
         ("saveAs", "Save As…", "s", "command,shift"),
+        ("printText", "Print Text", "p", "command"),
+        ("printMarkdown", "Print Markdown", "p", "command,shift"),
         ("close", "Close Document", "w", "command"),
         ("find", "Find…", "f", "command"),
         ("replace", "Find and Replace…", "f", "command,option"),
