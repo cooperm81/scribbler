@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import PDFKit
 import Markdown
 
 /// Full block-level Markdown parsing via Apple's swift-markdown package.
@@ -218,14 +219,85 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === snapshot else { return }
+        // Finish the WebKit navigation callback before entering a modal print loop.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.snapshot === webView else { return }
+            self.printSnapshot(webView)
+        }
+    }
+
+    private func printSnapshot(_ webView: WKWebView) {
         defer { reset() }
         let info = NSPrintInfo.shared.copy() as! NSPrintInfo
         info.horizontalPagination = .fit
         info.verticalPagination = .automatic
         info.isVerticallyCentered = false
-        let operation = webView.printOperation(with: info)
-        operation.jobTitle = title
-        operation.run()
+
+        do {
+            let document = try renderPages(webView, info: info)
+            guard snapshot === webView else { return }
+            guard document.pageCount > 0, hasVisibleContent(document) else {
+                throw PrintError("The rendered pages are blank. Nothing was sent to the printer.")
+            }
+            // The panel and the printer now consume the same immutable pages.
+            let job: NSPrintOperation? = document.printOperation(
+                for: info, scalingMode: .pageScaleDownToFit, autoRotate: true)
+            guard let job else { throw PrintError("Could not prepare the PDF for printing.") }
+            job.jobTitle = title
+            withExtendedLifetime(document) { _ = job.run() }
+        } catch {
+            guard snapshot === webView else { return }
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    private struct PrintError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    private func renderPages(_ webView: WKWebView, info: NSPrintInfo) throws -> PDFDocument {
+        // Use WebKit's paginated layout. A web view screenshot would be a single tall page.
+        let files = FileManager.default
+        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false,
+                                  attributes: [.posixPermissions: 0o700])
+        defer { try? files.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("pages.pdf")
+        let layout = info.copy() as! NSPrintInfo
+        layout.jobDisposition = .save
+        layout.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url as NSURL
+        layout.dictionary()[NSPrintInfo.AttributeKey.allPages] = true
+        let render = webView.printOperation(with: layout)
+        render.showsPrintPanel = false
+        render.showsProgressPanel = false
+        render.canSpawnSeparateThread = false
+        guard render.run(), let pdf = PDFDocument(data: try Data(contentsOf: url)) else {
+            throw PrintError("Scribbler could not render the print pages.")
+        }
+        return pdf
+    }
+
+    private func hasVisibleContent(_ document: PDFDocument) -> Bool {
+        // Check actual ink, including images and tables, without rasterizing the print job.
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index), let ref = page.pageRef else { continue }
+            let size = 256
+            guard let context = CGContext(data: nil, width: size, height: size,
+                bitsPerComponent: 8, bytesPerRow: size, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue) else { continue }
+            let bounds = CGRect(x: 0, y: 0, width: CGFloat(size), height: CGFloat(size))
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(bounds)
+            context.concatenate(ref.getDrawingTransform(.mediaBox, rect: bounds,
+                                                        rotate: 0, preserveAspectRatio: true))
+            context.drawPDFPage(ref)
+            if let data = context.data,
+               UnsafeRawBufferPointer(start: data, count: size * size).contains(where: { $0 < 245 }) {
+                return true
+            }
+        }
+        return false
     }
 
     private func reset() {
