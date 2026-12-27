@@ -181,6 +181,18 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var busy = false
     private var snapshot: WKWebView?
     private var title = ""
+    private var timeout: Task<Void, Never>?
+    private var pageSize = CGSize.zero
+
+    private func armTimeout() {
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+            catch { return }
+            guard let self, let view = self.snapshot else { return }
+            self.failed(view, PrintError("Preparing the print preview timed out. Please try again."))
+        }
+    }
 
     func start(source: String, title: String, markdown: Bool) {
         guard !busy else { return }
@@ -188,9 +200,13 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         self.title = title
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 720, height: 960),
+        // Match CSS pixels (96/in) to paper points (72/in).
+        let paper = NSPrintInfo.shared.paperSize
+        pageSize = CGSize(width: round(paper.width * 4 / 3), height: round(paper.height * 4 / 3))
+        let view = WKWebView(frame: NSRect(origin: .zero, size: pageSize),
                              configuration: configuration)
         snapshot = view
+        armTimeout()
         view.navigationDelegate = self
 
         // A div preserves an initial newline that HTML strips from a pre element.
@@ -201,6 +217,10 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         <style>
         :root { color-scheme: light; }
         body { margin: 0; color: black; background: white; font-size: 11pt; }
+        html, body { overflow: hidden; }
+        #sheet { margin: 48px; overflow: hidden; height: calc(100vh - 96px); }
+        #pages { height: 100%; column-count: 1; column-gap: 0; column-fill: auto; }
+        img { max-height: calc(100vh - 96px); object-fit: contain; }
         .source { font: 10pt Menlo, monospace; }
         .source, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
         pre, .table-wrap { overflow: visible; }
@@ -213,41 +233,33 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         a, blockquote, h6 { color: #333; }
         </style>
         """
-        let html = MarkdownPreviewView.makePage(styles: styles, content: content)
+        let sheet = "<div id='sheet'><div id='pages'>\(content)</div></div>"
+        let html = MarkdownPreviewView.makePage(styles: styles, content: sheet)
         view.loadHTMLString(html, baseURL: nil)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === snapshot else { return }
-        // Finish the WebKit navigation callback before entering a modal print loop.
-        DispatchQueue.main.async { [weak self] in
+        Task { @MainActor [weak self] in
             guard let self, self.snapshot === webView else { return }
-            self.printSnapshot(webView)
-        }
-    }
-
-    private func printSnapshot(_ webView: WKWebView) {
-        defer { reset() }
-        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
-        info.horizontalPagination = .fit
-        info.verticalPagination = .automatic
-        info.isVerticallyCentered = false
-
-        do {
-            let document = try renderPages(webView, info: info)
-            guard snapshot === webView else { return }
-            guard document.pageCount > 0, hasVisibleContent(document) else {
-                throw PrintError("The rendered pages are blank. Nothing was sent to the printer.")
+            do {
+                let document = try await self.renderPages(webView)
+                guard self.snapshot === webView else { return }
+                self.timeout?.cancel()
+                guard self.hasVisibleContent(document) else {
+                    throw PrintError("The rendered pages are blank. Nothing was sent to the printer.")
+                }
+                let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+                let job: NSPrintOperation? = document.printOperation(
+                    for: info, scalingMode: .pageScaleDownToFit, autoRotate: true)
+                guard let job else { throw PrintError("Could not prepare the PDF for printing.") }
+                job.jobTitle = self.title
+                webView.navigationDelegate = nil
+                withExtendedLifetime(document) { _ = job.run() }
+                self.reset()
+            } catch {
+                self.failed(webView, error)
             }
-            // The panel and the printer now consume the same immutable pages.
-            let job: NSPrintOperation? = document.printOperation(
-                for: info, scalingMode: .pageScaleDownToFit, autoRotate: true)
-            guard let job else { throw PrintError("Could not prepare the PDF for printing.") }
-            job.jobTitle = title
-            withExtendedLifetime(document) { _ = job.run() }
-        } catch {
-            guard snapshot === webView else { return }
-            NSAlert(error: error).runModal()
         }
     }
 
@@ -256,26 +268,37 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         init(_ message: String) { errorDescription = message }
     }
 
-    private func renderPages(_ webView: WKWebView, info: NSPrintInfo) throws -> PDFDocument {
-        // Use WebKit's paginated layout. A web view screenshot would be a single tall page.
-        let files = FileManager.default
-        let directory = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try files.createDirectory(at: directory, withIntermediateDirectories: false,
-                                  attributes: [.posixPermissions: 0o700])
-        defer { try? files.removeItem(at: directory) }
-        let url = directory.appendingPathComponent("pages.pdf")
-        let layout = info.copy() as! NSPrintInfo
-        layout.jobDisposition = .save
-        layout.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = url as NSURL
-        layout.dictionary()[NSPrintInfo.AttributeKey.allPages] = true
-        let render = webView.printOperation(with: layout)
-        render.showsPrintPanel = false
-        render.showsProgressPanel = false
-        render.canSpawnSeparateThread = false
-        guard render.run(), let pdf = PDFDocument(data: try Data(contentsOf: url)) else {
-            throw PrintError("Scribbler could not render the print pages.")
+    // WebKit lays text into page-sized columns so lines and rows can break naturally.
+    // Capture one column at a time without running a hidden NSPrintOperation.
+    private func renderPages(_ view: WKWebView) async throws -> PDFDocument {
+        let result = try await view.callAsyncJavaScript("""
+            await document.fonts.ready;
+            const pages = document.getElementById('pages');
+            if (!pages.clientWidth) throw new Error('Missing page dimensions');
+            return Math.max(1, Math.ceil(pages.scrollWidth / pages.clientWidth));
+            """, arguments: [:], in: nil, in: .defaultClient)
+        guard let count = result as? Int, count > 0 else {
+            throw PrintError("Could not determine the number of pages.")
         }
-        return pdf
+        let document = PDFDocument()
+        let config = WKPDFConfiguration()
+        config.rect = CGRect(origin: .zero, size: pageSize)
+        for index in 0..<count {
+            guard snapshot === view else { throw CancellationError() }
+            armTimeout()
+            _ = try await view.callAsyncJavaScript("""
+                const pages = document.getElementById('pages');
+                pages.style.transform = 'translateX(' + (-index * pages.clientWidth) + 'px)';
+                return pages.getBoundingClientRect().left;
+                """, arguments: ["index": index], in: nil, in: .defaultClient)
+            guard snapshot === view else { throw CancellationError() }
+            let data = try await view.pdf(configuration: config)
+            guard let page = PDFDocument(data: data)?.page(at: 0) else {
+                throw PrintError("Could not prepare page \(index + 1) for printing.")
+            }
+            document.insert(page, at: index)
+        }
+        return document
     }
 
     private func hasVisibleContent(_ document: PDFDocument) -> Bool {
@@ -301,7 +324,10 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     }
 
     private func reset() {
+        timeout?.cancel()
+        timeout = nil
         snapshot?.navigationDelegate = nil
+        snapshot?.stopLoading()
         snapshot = nil
         busy = false
     }
