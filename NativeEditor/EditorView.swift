@@ -176,6 +176,7 @@ struct EditorView: View {
                     if showMarkdownPreview {
                         Divider()
                         MarkdownPreviewView(source: activeText)
+                            .id(store.activeID)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }

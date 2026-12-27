@@ -12,13 +12,18 @@ struct MarkdownPreviewView: NSViewRepresentable {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
+        webView.loadHTMLString(Self.page, baseURL: nil)
         return webView
     }
 
     func updateNSView(_ webView: WKWebView, context: Context) {
-        guard context.coordinator.lastSource != source else { return }
-        context.coordinator.lastSource = source
-        let content = HTMLRenderer.render(Document(parsing: source))
+        let coordinator = context.coordinator
+        guard coordinator.lastSource != source else { return }
+        coordinator.lastSource = source
+        if coordinator.ready { coordinator.refresh(webView) }
+    }
+
+    private static let page: String = {
         let css = """
         :root { color-scheme: light dark; }
         body { font: 15px -apple-system, BlinkMacSystemFont, sans-serif; line-height: 1.55;
@@ -33,6 +38,10 @@ struct MarkdownPreviewView: NSViewRepresentable {
         :not(pre)>code { background: #f2f3f5; padding: 2px 4px; border-radius: 3px; }
         blockquote { margin-left: 0; padding-left: 15px; border-left: 3px solid #aaa; color: #666; }
         hr { border: 0; border-top: 1px solid #ccc; margin: 22px 0; }
+        .table-wrap { overflow-x: auto; margin: 1em 0; }
+        th { background: #80808024; }
+        tbody tr:nth-child(even) { background: #8080800d; }
+        th,td { min-width: 4em; vertical-align: top; overflow-wrap: normal; }
         table { border-collapse: collapse; width: 100%; } th,td { border: 1px solid #ccc; padding: 6px 10px; }
         a { color: #1769aa; } img { max-width: 100%; }
         @media(prefers-color-scheme: dark) {
@@ -41,19 +50,53 @@ struct MarkdownPreviewView: NSViewRepresentable {
           hr,th,td { border-color: #555; } a { color: #78baff; }
         }
         """
-        let html = """
+        return """
         <!doctype html><html><head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        <style>\(css)</style></head><body>\(content)</body></html>
+        <style>\(css)</style></head><body></body></html>
         """
-        webView.loadHTMLString(html, baseURL: nil)
-    }
+    }()
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    @MainActor final class Coordinator: NSObject, WKNavigationDelegate {
         var lastSource: String?
+        var ready = false
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            ready = true
+            refresh(webView)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            ready = false
+            webView.loadHTMLString(MarkdownPreviewView.page, baseURL: nil)
+        }
+
+        func refresh(_ webView: WKWebView) {
+            guard let lastSource else { return }
+            let html = HTMLRenderer.render(Document(parsing: lastSource))
+            // Only this isolated script runs. Markdown is passed as data.
+            webView.callAsyncJavaScript("""
+                const x = window.scrollX, y = window.scrollY;
+                const template = document.createElement('template');
+                template.innerHTML = html;
+                const body = document.body;
+                const old = Array.from(body.childNodes);
+                const next = Array.from(template.content.childNodes);
+                let start = 0, end = old.length, limit = next.length;
+                while (start < end && start < limit && old[start].isEqualNode(next[start])) start++;
+                while (end > start && limit > start && old[end-1].isEqualNode(next[limit-1])) {
+                    end--;
+                    limit--;
+                }
+                for (let i = start; i < end; i++) old[i].remove();
+                for (let i = start; i < limit; i++) body.insertBefore(next[i], old[end] || null);
+                window.scrollTo(x, y);
+                """, arguments: ["html": html], in: nil, in: .defaultClient, completionHandler: nil)
+        }
+
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
             if navigationAction.navigationType == .linkActivated {
@@ -75,6 +118,27 @@ private enum HTMLRenderer {
     }
 
     static func render(_ node: Markup) -> String {
+        if let table = node as? Markdown.Table {
+            let alignments = table.columnAlignments
+            func row(_ rowNode: Markup, tag: String) -> String {
+                let cells = rowNode.children.enumerated().map { index, cell in
+                    let alignment = alignments.indices.contains(index) ? alignments[index] : nil
+                    let style: String
+                    switch alignment {
+                    case .center: style = "center"
+                    case .right: style = "right"
+                    default: style = "left"
+                    }
+                    return "<\(tag) style=\"text-align: \(style)\">\(render(cell))</\(tag)>"
+                }.joined()
+                return "<tr>\(cells)</tr>"
+            }
+            let header = row(table.head, tag: "th")
+            let rows = table.body.children.map { row($0, tag: "td") }.joined()
+            return """
+            <div class="table-wrap"><table><thead>\(header)</thead><tbody>\(rows)</tbody></table></div>
+            """
+        }
         let inner = node.children.map { render($0) }.joined()
         switch node {
         case let heading as Heading: return "<h\(heading.level)>\(inner)</h\(heading.level)>"
