@@ -4,6 +4,10 @@ import PDFKit
 @main
 struct PrintPagesTests {
     @MainActor static func main() {
+        func fail(_ message: String) -> Never {
+            FileHandle.standardError.write(Data(("Test failure: " + message + "\n").utf8))
+            exit(1)
+        }
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         let printer = DocumentPrinter()
@@ -12,13 +16,16 @@ struct PrintPagesTests {
         var markdown = true
         printer.onPrepared = { result in
             switch result {
-            case .failure(let error): fatalError(error.localizedDescription)
+            case .failure(let error): fail(error.localizedDescription)
             case .success(let pdf):
                 let pages = (0..<pdf.pageCount).map { pdf.page(at: $0)?.string ?? "" }
-                precondition(pages.count > 1 && pages.allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }, "Empty PDF page")
+                for (i, page) in pages.enumerated() {
+                    NSLog("Page %d: %@ ... %@", i, String(page.prefix(32)), String(page.suffix(32)))
+                }
+                guard pages.count > 1, pages.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { fail("Empty or single page") }
                 let text = pages.joined(separator: "\n")
                 for marker in markers {
-                    precondition(text.components(separatedBy: marker).count == 2, "Missing or duplicate \(marker)")
+                    guard text.components(separatedBy: marker).count == 2 else { fail("Missing or duplicate \(marker)") }
                 }
                 print("Verified \(pages.count) pages, markdown=\(markdown)")
                 if markdown {
