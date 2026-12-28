@@ -35,6 +35,14 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             build
+      - name: Test multipage printing with WebKit
+        timeout-minutes: 3
+        run: |
+          swiftc -parse-as-library -I build/Build/Products/Release -I build/Build/Products/Release/Modules \
+            NativeEditor/MarkdownPreviewView.swift Tests/PrintPagesTests.swift \
+            $(find build/Build/Products/Release -maxdepth 1 -name '*.o') \
+            -o /tmp/scribbler-print-tests
+          /tmp/scribbler-print-tests
       - name: Package test app
         run: |
           ditto -c -k --keepParent \
