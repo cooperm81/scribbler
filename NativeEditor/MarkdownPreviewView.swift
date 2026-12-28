@@ -307,11 +307,27 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         for index in 0..<count {
             guard snapshot === view else { throw CancellationError() }
             armTimeout()
-            let _: Any? = try await view.callAsyncJavaScript("""
-                const pages = document.getElementById('pages');
-                pages.style.transform = 'translateX(' + (-index * pages.clientWidth) + 'px)';
-                return pages.getBoundingClientRect().left;
-                """, arguments: ["index": index], in: nil, in: .defaultClient)
+            let offset: Int = try await withCheckedThrowingContinuation { continuation in
+                view.callAsyncJavaScript("""
+                    const pages = document.getElementById('pages');
+                    const x = index * pages.clientWidth;
+                    pages.style.transform = 'translateX(' + (-x) + 'px)';
+                    return String(Math.round(pages.getBoundingClientRect().left));
+                    """, arguments: ["index": index], in: nil, in: .defaultClient) { result in
+                        switch result {
+                        case .success(let value):
+                            guard let text = value as? String, let left = Int(text) else {
+                                continuation.resume(throwing: PrintError("Missing page position."))
+                                return
+                            }
+                            continuation.resume(returning: left)
+                        case .failure(let error): continuation.resume(throwing: error)
+                        }
+                    }
+            }
+            guard offset == 48 - index * sizes[1] else {
+                throw PrintError("WebKit could not position page \(index + 1).")
+            }
             guard snapshot === view else { throw CancellationError() }
             let data = try await view.pdf(configuration: config)
             guard let page = PDFDocument(data: data)?.page(at: 0) else {
