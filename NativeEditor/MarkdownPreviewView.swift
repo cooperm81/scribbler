@@ -220,7 +220,7 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         body { margin: 0; color: black; background: white; font-size: 11pt; }
         html, body { overflow: hidden; }
         #sheet { margin: 48px; overflow: hidden; height: calc(100vh - 96px); }
-        #pages { height: 100%; column-count: 1; column-gap: 0; column-fill: auto; }
+        #pages { display: flow-root; }
         img { max-height: calc(100vh - 96px); object-fit: contain; }
         .source { font: 10pt Menlo, monospace; }
         .source, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -274,58 +274,83 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         init(_ message: String) { errorDescription = message }
     }
 
-    // WebKit lays text into page-sized columns so lines and rows can break naturally.
-    // Capture one column at a time without running a hidden NSPrintOperation.
-    private func renderPages(_ view: WKWebView) async throws -> PDFDocument {
-        // Read the actual layout dimensions through WebKit's explicit result callback.
-        // Avoid depending on how a JavaScript number bridges to Swift Int.
-        let dimensions: String = try await withCheckedThrowingContinuation { continuation in
-            view.callAsyncJavaScript("""
-                await document.fonts.ready;
-                const pages = document.getElementById('pages');
-                return [pages.scrollWidth, pages.clientWidth, pages.clientHeight].join(',');
-                """, arguments: [:], in: nil, in: .defaultClient) { result in
-                    switch result {
-                    case .success(let value):
-                        if let text = value as? String {
-                            continuation.resume(returning: text)
-                        } else {
-                            continuation.resume(throwing: PrintError("WebKit returned no print dimensions."))
-                        }
-                    case .failure(let error): continuation.resume(throwing: error)
+    // Explicitly request a completion handler. Without one Swift may select
+    // the fire-and-forget overload even if the call is marked with await.
+    private func layout(_ script: String, in view: WKWebView, arguments: [String: Any] = [:]) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            view.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let value):
+                    if let text = value as? String {
+                        continuation.resume(returning: text)
+                    } else {
+                        continuation.resume(throwing: PrintError("WebKit returned no print dimensions."))
                     }
+                case .failure(let error): continuation.resume(throwing: error)
                 }
+            }
         }
-        let sizes = dimensions.split(separator: ",").compactMap { Int($0) }
-        guard sizes.count == 3, sizes.allSatisfy({ $0 > 0 }) else {
-            throw PrintError("Invalid print layout (content width, page width, height): \(dimensions)")
+    }
+
+    private func renderPages(_ view: WKWebView) async throws -> PDFDocument {
+        // Measure the continuous document. Move breaks above intersecting lines,
+        // images and table rows before clipping each paper-sized viewport.
+        let dimensions = try await layout("""
+            await document.fonts.ready;
+            const pages = document.getElementById('pages');
+            const height = document.getElementById('sheet').clientHeight;
+            const origin = pages.getBoundingClientRect().top;
+            const total = pages.scrollHeight;
+            if (!height || !total) throw new Error('No printable content');
+            const spans = [];
+            function add(rect) {
+                const top = Math.floor(rect.top - origin), bottom = Math.ceil(rect.bottom - origin);
+                if (bottom > top && bottom - top <= height) spans.push([top, bottom]);
+            }
+            const walker = document.createTreeWalker(pages, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            while (walker.nextNode()) {
+                range.selectNodeContents(walker.currentNode);
+                for (const rect of range.getClientRects()) add(rect);
+            }
+            for (const el of pages.querySelectorAll('tr,img,h1,h2,h3,h4,h5,h6'))
+                add(el.getBoundingClientRect());
+            spans.sort((a,b) => a[0]-b[0]);
+            const breaks = [0];
+            let cursor = 0;
+            while (breaks[breaks.length-1] + height < total) {
+                const start = breaks[breaks.length-1];
+                let end = start + height;
+                while (cursor < spans.length && spans[cursor][1] <= start) cursor++;
+                for (let k = cursor; k < spans.length && spans[k][0] < end; k++) {
+                    const [top, bottom] = spans[k];
+                    if (top > start && bottom > end) end = top;
+                }
+                if (cursor === spans.length) break;
+                breaks.push(end);
+            }
+            breaks.push(total);
+            return breaks.join(',');
+            """, in: view)
+        let breaks = dimensions.split(separator: ",").compactMap { Int($0) }
+        guard breaks.count >= 2, breaks.first == 0 else {
+            throw PrintError("WebKit did not return valid page breaks.")
         }
-        let count = 1 + (sizes[0] - 1) / sizes[1]
         let document = PDFDocument()
         let config = WKPDFConfiguration()
         config.rect = CGRect(origin: .zero, size: pageSize)
-        for index in 0..<count {
+        for index in 0..<(breaks.count - 1) {
             guard snapshot === view else { throw CancellationError() }
             armTimeout()
-            let offset: Int = try await withCheckedThrowingContinuation { continuation in
-                view.callAsyncJavaScript("""
-                    const pages = document.getElementById('pages');
-                    const x = index * pages.clientWidth;
-                    pages.style.transform = 'translateX(' + (-x) + 'px)';
-                    return String(Math.round(pages.getBoundingClientRect().left));
-                    """, arguments: ["index": index], in: nil, in: .defaultClient) { result in
-                        switch result {
-                        case .success(let value):
-                            guard let text = value as? String, let left = Int(text) else {
-                                continuation.resume(throwing: PrintError("Missing page position."))
-                                return
-                            }
-                            continuation.resume(returning: left)
-                        case .failure(let error): continuation.resume(throwing: error)
-                        }
-                    }
-            }
-            guard offset == 48 - index * sizes[1] else {
+            let top = breaks[index]
+            let position = try await layout("""
+                const sheet = document.getElementById('sheet');
+                const pages = document.getElementById('pages');
+                sheet.style.height = height + 'px';
+                pages.style.transform = 'translateY(' + (-topOffset) + 'px)';
+                return String(Math.round(sheet.getBoundingClientRect().top - pages.getBoundingClientRect().top));
+                """, in: view, arguments: ["topOffset": top, "height": breaks[index + 1] - top])
+            guard Int(position) == top else {
                 throw PrintError("WebKit could not position page \(index + 1).")
             }
             guard snapshot === view else { throw CancellationError() }
