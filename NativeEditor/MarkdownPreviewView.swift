@@ -213,7 +213,9 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         // A div preserves an initial newline that HTML strips from a pre element.
         let content = markdown
             ? HTMLRenderer.render(Document(parsing: source))
-            : "<div class=\"source\">\(HTMLRenderer.escape(source))</div>"
+            : source.components(separatedBy: "\n").map { line in
+                "<div class=\"source\">\(line.isEmpty ? "<br>" : HTMLRenderer.escape(line))</div>"
+            }.joined()
         let styles = """
         <style>
         :root { color-scheme: light; }
@@ -326,7 +328,7 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
                     const [top, bottom] = spans[k];
                     if (top > start && bottom > end) end = top;
                 }
-                if (cursor === spans.length) break;
+                if (cursor === spans.length || spans[spans.length - 1][1] <= end) break;
                 breaks.push(end);
             }
             breaks.push(total);
@@ -346,6 +348,15 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
             let position = try await layout("""
                 const sheet = document.getElementById('sheet');
                 const pages = document.getElementById('pages');
+                // Exclude adjacent blocks from PDF text extraction as well as
+                // visually clipping them. PDFKit may index text beyond a clip.
+                const origin = pages.getBoundingClientRect().top;
+                const blocks = Array.from(pages.children);
+                const visible = blocks.map(block => {
+                    const r = block.getBoundingClientRect();
+                    return r.bottom - origin > topOffset && r.top - origin < topOffset + height;
+                });
+                blocks.forEach((block, i) => block.style.visibility = visible[i] ? 'visible' : 'hidden');
                 sheet.style.height = height + 'px';
                 pages.style.transform = 'translateY(' + (-topOffset) + 'px)';
                 return String(Math.round(sheet.getBoundingClientRect().top - pages.getBoundingClientRect().top));
