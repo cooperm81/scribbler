@@ -181,6 +181,7 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var busy = false
     private var snapshot: WKWebView?
     private var title = ""
+    var onPrepared: ((Result<PDFDocument, Error>) -> Void)?
     private var timeout: Task<Void, Never>?
     private var pageSize = CGSize.zero
 
@@ -249,6 +250,11 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
                 guard self.hasVisibleContent(document) else {
                     throw PrintError("The rendered pages are blank. Nothing was sent to the printer.")
                 }
+                if let onPrepared = self.onPrepared {
+                    self.reset()
+                    onPrepared(.success(document))
+                    return
+                }
                 let info = NSPrintInfo.shared.copy() as! NSPrintInfo
                 let job: NSPrintOperation? = document.printOperation(
                     for: info, scalingMode: .pageScaleDownToFit, autoRotate: true)
@@ -271,22 +277,37 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     // WebKit lays text into page-sized columns so lines and rows can break naturally.
     // Capture one column at a time without running a hidden NSPrintOperation.
     private func renderPages(_ view: WKWebView) async throws -> PDFDocument {
-        let result = try await view.callAsyncJavaScript("""
-            await document.fonts.ready;
-            const pages = document.getElementById('pages');
-            if (!pages.clientWidth) throw new Error('Missing page dimensions');
-            return Math.max(1, Math.ceil(pages.scrollWidth / pages.clientWidth));
-            """, arguments: [:], in: nil, in: .defaultClient)
-        guard let count = result as? Int, count > 0 else {
-            throw PrintError("Could not determine the number of pages.")
+        // Read the actual layout dimensions through WebKit's explicit result callback.
+        // Avoid depending on how a JavaScript number bridges to Swift Int.
+        let dimensions: String = try await withCheckedThrowingContinuation { continuation in
+            view.callAsyncJavaScript("""
+                await document.fonts.ready;
+                const pages = document.getElementById('pages');
+                return [pages.scrollWidth, pages.clientWidth, pages.clientHeight].join(',');
+                """, arguments: [:], in: nil, in: .defaultClient) { result in
+                    switch result {
+                    case .success(let value):
+                        if let text = value as? String {
+                            continuation.resume(returning: text)
+                        } else {
+                            continuation.resume(throwing: PrintError("WebKit returned no print dimensions."))
+                        }
+                    case .failure(let error): continuation.resume(throwing: error)
+                    }
+                }
         }
+        let sizes = dimensions.split(separator: ",").compactMap { Int($0) }
+        guard sizes.count == 3, sizes.allSatisfy({ $0 > 0 }) else {
+            throw PrintError("Invalid print layout (content width, page width, height): \(dimensions)")
+        }
+        let count = 1 + (sizes[0] - 1) / sizes[1]
         let document = PDFDocument()
         let config = WKPDFConfiguration()
         config.rect = CGRect(origin: .zero, size: pageSize)
         for index in 0..<count {
             guard snapshot === view else { throw CancellationError() }
             armTimeout()
-            _ = try await view.callAsyncJavaScript("""
+            let _: Any? = try await view.callAsyncJavaScript("""
                 const pages = document.getElementById('pages');
                 pages.style.transform = 'translateX(' + (-index * pages.clientWidth) + 'px)';
                 return pages.getBoundingClientRect().left;
@@ -335,7 +356,8 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     private func failed(_ view: WKWebView, _ error: Error) {
         guard view === snapshot else { return }
         reset()
-        NSAlert(error: error).runModal()
+        if let onPrepared { onPrepared(.failure(error)) }
+        else { NSAlert(error: error).runModal() }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
