@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import PDFKit
 import Markdown
 
 /// Full block-level Markdown parsing via Apple's swift-markdown package.
@@ -180,6 +181,19 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     @Published private(set) var busy = false
     private var snapshot: WKWebView?
     private var title = ""
+    var onPrepared: ((Result<PDFDocument, Error>) -> Void)?
+    private var timeout: Task<Void, Never>?
+    private var pageSize = CGSize.zero
+
+    private func armTimeout() {
+        timeout?.cancel()
+        timeout = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+            catch { return }
+            guard let self, let view = self.snapshot else { return }
+            self.failed(view, PrintError("Preparing the print preview timed out. Please try again."))
+        }
+    }
 
     func start(source: String, title: String, markdown: Bool) {
         guard !busy else { return }
@@ -187,19 +201,29 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         self.title = title
         let configuration = WKWebViewConfiguration()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
-        let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 720, height: 960),
+        // Match CSS pixels (96/in) to paper points (72/in).
+        let paper = NSPrintInfo.shared.paperSize
+        pageSize = CGSize(width: round(paper.width * 4 / 3), height: round(paper.height * 4 / 3))
+        let view = WKWebView(frame: NSRect(origin: .zero, size: pageSize),
                              configuration: configuration)
         snapshot = view
+        armTimeout()
         view.navigationDelegate = self
 
         // A div preserves an initial newline that HTML strips from a pre element.
         let content = markdown
             ? HTMLRenderer.render(Document(parsing: source))
-            : "<div class=\"source\">\(HTMLRenderer.escape(source))</div>"
+            : source.components(separatedBy: "\n").map { line in
+                "<div class=\"source\">\(line.isEmpty ? "<br>" : HTMLRenderer.escape(line))</div>"
+            }.joined()
         let styles = """
         <style>
         :root { color-scheme: light; }
         body { margin: 0; color: black; background: white; font-size: 11pt; }
+        html, body { overflow: hidden; }
+        #sheet { margin: 48px; overflow: hidden; height: calc(100vh - 96px); }
+        #pages { display: flow-root; }
+        img { max-height: calc(100vh - 96px); object-fit: contain; }
         .source { font: 10pt Menlo, monospace; }
         .source, pre { white-space: pre-wrap; overflow-wrap: anywhere; }
         pre, .table-wrap { overflow: visible; }
@@ -212,24 +236,171 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
         a, blockquote, h6 { color: #333; }
         </style>
         """
-        let html = MarkdownPreviewView.makePage(styles: styles, content: content)
+        let sheet = "<div id='sheet'><div id='pages'>\(content)</div></div>"
+        let html = MarkdownPreviewView.makePage(styles: styles, content: sheet)
         view.loadHTMLString(html, baseURL: nil)
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard webView === snapshot else { return }
-        defer { reset() }
-        let info = NSPrintInfo.shared.copy() as! NSPrintInfo
-        info.horizontalPagination = .fit
-        info.verticalPagination = .automatic
-        info.isVerticallyCentered = false
-        let operation = webView.printOperation(with: info)
-        operation.jobTitle = title
-        operation.run()
+        Task { @MainActor [weak self] in
+            guard let self, self.snapshot === webView else { return }
+            do {
+                let document = try await self.renderPages(webView)
+                guard self.snapshot === webView else { return }
+                self.timeout?.cancel()
+                guard self.hasVisibleContent(document) else {
+                    throw PrintError("The rendered pages are blank. Nothing was sent to the printer.")
+                }
+                if let onPrepared = self.onPrepared {
+                    self.reset()
+                    onPrepared(.success(document))
+                    return
+                }
+                let info = NSPrintInfo.shared.copy() as! NSPrintInfo
+                let job: NSPrintOperation? = document.printOperation(
+                    for: info, scalingMode: .pageScaleDownToFit, autoRotate: true)
+                guard let job else { throw PrintError("Could not prepare the PDF for printing.") }
+                job.jobTitle = self.title
+                webView.navigationDelegate = nil
+                withExtendedLifetime(document) { _ = job.run() }
+                self.reset()
+            } catch {
+                self.failed(webView, error)
+            }
+        }
+    }
+
+    private struct PrintError: LocalizedError {
+        let errorDescription: String?
+        init(_ message: String) { errorDescription = message }
+    }
+
+    // Explicitly request a completion handler. Without one Swift may select
+    // the fire-and-forget overload even if the call is marked with await.
+    private func layout(_ script: String, in view: WKWebView, arguments: [String: Any] = [:]) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            view.callAsyncJavaScript(script, arguments: arguments, in: nil, in: .defaultClient) { result in
+                switch result {
+                case .success(let value):
+                    if let text = value as? String {
+                        continuation.resume(returning: text)
+                    } else {
+                        continuation.resume(throwing: PrintError("WebKit returned no print dimensions."))
+                    }
+                case .failure(let error): continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func renderPages(_ view: WKWebView) async throws -> PDFDocument {
+        // Measure the continuous document. Move breaks above intersecting lines,
+        // images and table rows before clipping each paper-sized viewport.
+        let dimensions = try await layout("""
+            await document.fonts.ready;
+            const pages = document.getElementById('pages');
+            const height = document.getElementById('sheet').clientHeight;
+            const origin = pages.getBoundingClientRect().top;
+            const total = pages.scrollHeight;
+            if (!height || !total) throw new Error('No printable content');
+            const spans = [];
+            function add(rect) {
+                const top = Math.floor(rect.top - origin), bottom = Math.ceil(rect.bottom - origin);
+                if (bottom > top && bottom - top <= height) spans.push([top, bottom]);
+            }
+            const walker = document.createTreeWalker(pages, NodeFilter.SHOW_TEXT);
+            const range = document.createRange();
+            while (walker.nextNode()) {
+                range.selectNodeContents(walker.currentNode);
+                for (const rect of range.getClientRects()) add(rect);
+            }
+            for (const el of pages.querySelectorAll('tr,img,h1,h2,h3,h4,h5,h6'))
+                add(el.getBoundingClientRect());
+            spans.sort((a,b) => a[0]-b[0]);
+            const breaks = [0];
+            let cursor = 0;
+            while (breaks[breaks.length-1] + height < total) {
+                const start = breaks[breaks.length-1];
+                let end = start + height;
+                while (cursor < spans.length && spans[cursor][1] <= start) cursor++;
+                for (let k = cursor; k < spans.length && spans[k][0] < end; k++) {
+                    const [top, bottom] = spans[k];
+                    if (top > start && bottom > end) end = top;
+                }
+                if (cursor === spans.length || spans[spans.length - 1][1] <= end) break;
+                breaks.push(end);
+            }
+            breaks.push(total);
+            return breaks.join(',');
+            """, in: view)
+        let breaks = dimensions.split(separator: ",").compactMap { Int($0) }
+        guard breaks.count >= 2, breaks.first == 0 else {
+            throw PrintError("WebKit did not return valid page breaks.")
+        }
+        let document = PDFDocument()
+        let config = WKPDFConfiguration()
+        config.rect = CGRect(origin: .zero, size: pageSize)
+        for index in 0..<(breaks.count - 1) {
+            guard snapshot === view else { throw CancellationError() }
+            armTimeout()
+            let top = breaks[index]
+            let position = try await layout("""
+                const sheet = document.getElementById('sheet');
+                const pages = document.getElementById('pages');
+                // Exclude adjacent blocks from PDF text extraction as well as
+                // visually clipping them. PDFKit may index text beyond a clip.
+                const origin = pages.getBoundingClientRect().top;
+                const blocks = Array.from(pages.children);
+                const visible = blocks.map(block => {
+                    const r = block.getBoundingClientRect();
+                    return r.bottom - origin > topOffset && r.top - origin < topOffset + height;
+                });
+                blocks.forEach((block, i) => block.style.visibility = visible[i] ? 'visible' : 'hidden');
+                sheet.style.height = height + 'px';
+                pages.style.transform = 'translateY(' + (-topOffset) + 'px)';
+                return String(Math.round(sheet.getBoundingClientRect().top - pages.getBoundingClientRect().top));
+                """, in: view, arguments: ["topOffset": top, "height": breaks[index + 1] - top])
+            guard Int(position) == top else {
+                throw PrintError("WebKit could not position page \(index + 1).")
+            }
+            guard snapshot === view else { throw CancellationError() }
+            let data = try await view.pdf(configuration: config)
+            guard let page = PDFDocument(data: data)?.page(at: 0) else {
+                throw PrintError("Could not prepare page \(index + 1) for printing.")
+            }
+            document.insert(page, at: index)
+        }
+        return document
+    }
+
+    private func hasVisibleContent(_ document: PDFDocument) -> Bool {
+        // Check actual ink, including images and tables, without rasterizing the print job.
+        for index in 0..<document.pageCount {
+            guard let page = document.page(at: index), let ref = page.pageRef else { continue }
+            let size = 256
+            guard let context = CGContext(data: nil, width: size, height: size,
+                bitsPerComponent: 8, bytesPerRow: size, space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue) else { continue }
+            let bounds = CGRect(x: 0, y: 0, width: CGFloat(size), height: CGFloat(size))
+            context.setFillColor(gray: 1, alpha: 1)
+            context.fill(bounds)
+            context.concatenate(ref.getDrawingTransform(.mediaBox, rect: bounds,
+                                                        rotate: 0, preserveAspectRatio: true))
+            context.drawPDFPage(ref)
+            if let data = context.data,
+               UnsafeRawBufferPointer(start: data, count: size * size).contains(where: { $0 < 245 }) {
+                return true
+            }
+        }
+        return false
     }
 
     private func reset() {
+        timeout?.cancel()
+        timeout = nil
         snapshot?.navigationDelegate = nil
+        snapshot?.stopLoading()
         snapshot = nil
         busy = false
     }
@@ -237,7 +408,8 @@ final class DocumentPrinter: NSObject, ObservableObject, WKNavigationDelegate {
     private func failed(_ view: WKWebView, _ error: Error) {
         guard view === snapshot else { return }
         reset()
-        NSAlert(error: error).runModal()
+        if let onPrepared { onPrepared(.failure(error)) }
+        else { NSAlert(error: error).runModal() }
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
