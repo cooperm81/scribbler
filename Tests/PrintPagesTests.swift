@@ -25,7 +25,7 @@ struct PrintPagesTests {
                 guard pages.count > 1, pages.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { fail("Empty or single page") }
                 let text = pages.joined(separator: "\n")
                 for marker in markers {
-                    guard text.components(separatedBy: marker).count == 2 else { fail("Missing or duplicate \(marker)") }
+                    guard text.components(separatedBy: marker).count == 2 else { fail("Expected one \(marker), found \(text.components(separatedBy: marker).count - 1) on pages \(pages.indices.filter { pages[$0].contains(marker) })") }
                 }
                 print("Verified \(pages.count) pages, markdown=\(markdown)")
                 if markdown {
