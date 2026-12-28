@@ -36,13 +36,20 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
       - name: Test multipage printing with WebKit
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: |
-          swiftc -parse-as-library -I build/Build/Products/Release -I build/Build/Products/Release/Modules \
-            NativeEditor/MarkdownPreviewView.swift Tests/PrintPagesTests.swift \
-            $(find build/Build/Products/Release -maxdepth 1 -name '*.o') \
-            -o /tmp/scribbler-print-tests
-          /tmp/scribbler-print-tests
+          # Reuse the app target and its exact Markdown dependency with a test entry point.
+          mkdir -p "$RUNNER_TEMP/print-test"
+          cp -R NativeEditor Scribbler.xcodeproj "$RUNNER_TEMP/print-test/"
+          test_main="$RUNNER_TEMP/print-test/NativeEditor/NativeEditorApp.swift"
+          sed -i '' '/^@main$/d' "$test_main"
+          printf '\n' >> "$test_main"
+          cat Tests/PrintPagesTests.swift >> "$test_main"
+          cd "$RUNNER_TEMP/print-test"
+          xcodebuild -project Scribbler.xcodeproj -scheme Scribbler -configuration Release \
+            -destination 'platform=macOS' -derivedDataPath test-build \
+            CODE_SIGNING_ALLOWED=NO build
+          test-build/Build/Products/Release/Scribbler.app/Contents/MacOS/Scribbler
       - name: Package test app
         run: |
           ditto -c -k --keepParent \
